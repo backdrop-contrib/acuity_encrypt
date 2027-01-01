@@ -5,8 +5,8 @@
  * Hard key rotation for Acuity Encrypt (Phase 2).
  *
  * Re-encrypts every enc{from}: value as enc{to}: using the Batch API.
- * Walks BOTH field_data_* and field_revision_* tables for every field
- * instance using the encrypt widget — a source key can only be retired
+ * Walks BOTH field_data_* and field_revision_* tables for every text field,
+ * including any switched away from the encrypt widget — a source key can only be retired
  * once its revisions are migrated too.
  *
  * Rows are updated with direct db_update() (not $entity->save()) so entity
@@ -116,7 +116,7 @@ function acuity_encrypt_rotate_form_submit(array $form, array &$form_state): voi
   foreach (acuity_encrypt_encrypted_field_map() as $field_name => $info) {
     foreach ($info['tables'] as $table) {
       if (db_table_exists($table)) {
-        $operations[] = ['acuity_encrypt_rotate_table_op', [$table, $info['columns'], $from, $to]];
+        $operations[] = ['acuity_encrypt_rotate_table_op', [$table, $info['columns'], $from, $to, $info['max_length']]];
       }
     }
   }
@@ -144,7 +144,7 @@ function acuity_encrypt_rotate_form_submit(array $form, array &$form_state): voi
  * Rows that fail to decrypt are skipped permanently (tracked in the sandbox
  * so they cannot cause an infinite loop) and left byte-for-byte untouched.
  */
-function acuity_encrypt_rotate_table_op(string $table, array $columns, int $from, int $to, array &$context): void {
+function acuity_encrypt_rotate_table_op(string $table, array $columns, int $from, int $to, ?int $max_length, array &$context): void {
   if (!isset($context['sandbox']['skip'])) {
     $context['sandbox']['skip'] = 0;
     $context['results'] += ['updated' => 0, 'failed' => 0, 'from' => $from, 'to' => $to];
@@ -190,7 +190,8 @@ function acuity_encrypt_rotate_table_op(string $table, array $columns, int $from
         continue;
       }
       $new = acuity_encrypt_encrypt($plain, $to);
-      if ($new === FALSE) {
+      // A longer slot number makes the value longer. Never let it be cut off.
+      if ($new === FALSE || ($max_length && strlen($new) > $max_length)) {
         $row_failed = TRUE;
         continue;
       }
@@ -224,7 +225,7 @@ function acuity_encrypt_rotate_table_op(string $table, array $columns, int $from
       // row permanently so the LIKE query cannot loop on it forever.
       if ($row_failed) {
         $context['results']['failed']++;
-        watchdog('acuity_encrypt', 'Rotation: a value in @table could not be decrypted with slot @from — left untouched.', [
+        watchdog('acuity_encrypt', 'Rotation: a value in @table could not be moved from slot @from — left untouched.', [
           '@table' => $table, '@from' => $from,
         ], WATCHDOG_ERROR);
       }
@@ -272,13 +273,13 @@ function acuity_encrypt_rotate_finished(bool $success, array $results, array $_o
   ]));
 
   if ($failed > 0) {
-    backdrop_set_message(t('@failed value(s) could not be decrypted and were left untouched — see the log. They remain on slot @from.', [
+    backdrop_set_message(t('@failed value(s) could not be moved and were left untouched — see the log. They remain on slot @from.', [
       '@failed' => $failed, '@from' => $from,
     ]), 'warning');
   }
 
   if ($remaining === 0) {
-    backdrop_set_message(t('Slot @from now holds no encrypted data — it is Available. You can safely retire its key (e.g. remove acuity_encrypt_key@from from settings.php) after confirming your backups.', [
+    backdrop_set_message(t('Slot @from now holds no encrypted data — it is Available. If no other module encrypts its own data with this slot, you can retire its key (e.g. remove acuity_encrypt_key@from from settings.php) after confirming your backups.', [
       '@from' => $from,
     ]));
   }

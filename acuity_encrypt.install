@@ -64,3 +64,33 @@ function acuity_encrypt_update_1002(): void {
   }
   entity_info_cache_clear();
 }
+
+/**
+ * Clear cached and indexed text that may hold decrypted values.
+ */
+function acuity_encrypt_update_1003(): void {
+  // Views results and output cached for users who can see encrypted fields.
+  if (db_table_exists('cache_views_data')) {
+    cache('views_data')->flush();
+  }
+  // Node previews and stored edit forms. Anyone part-way through a form has to
+  // reload it.
+  db_delete('tempstore')
+    ->condition('collection', ['form', 'form_state', 'node_tempstore'], 'IN')
+    ->execute();
+  // Index content with encrypted fields again on the next cron runs.
+  if (db_table_exists('search_dataset')) {
+    $types = [];
+    foreach (acuity_encrypt_encrypted_field_map() as $info) {
+      $types = array_merge($types, $info['bundles']['node'] ?? []);
+    }
+    if ($types) {
+      $nids = db_select('node', 'n')->fields('n', ['nid'])->condition('type', array_unique($types), 'IN');
+      db_update('search_dataset')
+        ->fields(['reindex' => REQUEST_TIME])
+        ->condition('type', 'node')
+        ->condition('sid', $nids, 'IN')
+        ->execute();
+    }
+  }
+}

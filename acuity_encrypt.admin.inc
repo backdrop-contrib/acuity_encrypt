@@ -34,12 +34,89 @@ function _acuity_encrypt_private_key_realpath(int $slot = 1): string|false {
  */
 function _acuity_encrypt_private_dir_is_safe(): bool {
   $private_real = backdrop_realpath('private://');
-  $webroot      = backdrop_realpath(BACKDROP_ROOT);
+  return $private_real && !_acuity_encrypt_in_webroot($private_real);
+}
 
-  if (!$private_real || !$webroot) {
-    return FALSE;
+/**
+ * Returns TRUE if a real path is inside the webroot, or that can't be told.
+ */
+function _acuity_encrypt_in_webroot(string $path): bool {
+  $webroot = realpath(BACKDROP_ROOT);
+  if (!$webroot) {
+    return TRUE;
   }
-  return strpos($private_real, $webroot) !== 0;
+  $clean = function ($value) {
+    $value = rtrim(str_replace('\\', '/', $value), '/') . '/';
+    return DIRECTORY_SEPARATOR === '\\' ? strtolower($value) : $value;
+  };
+  return strpos($clean($path), $clean($webroot)) === 0;
+}
+
+/**
+ * Returns TRUE if text looks like a key: one line, no more than 512 characters.
+ */
+function _acuity_encrypt_looks_like_key(string $text): bool {
+  return $text !== '' && strlen($text) <= 512 && !preg_match('/[\r\n\0]/', $text);
+}
+
+/**
+ * Checks a path entered for an external key file.
+ *
+ * @param string $path
+ *   The path entered.
+ * @param string $current
+ *   The path already saved for the slot, which may keep its file name.
+ *
+ * @return string|null
+ *   An error message, or NULL if the path can be used.
+ */
+function _acuity_encrypt_external_path_error(string $path, string $current = ''): ?string {
+  if ($path === '') {
+    return t('Please enter the full path to your key file.');
+  }
+  // realpath() fails for stream wrappers such as public://, which must not be
+  // used: they would get round the webroot check.
+  $real = strpos($path, '://') === FALSE ? realpath($path) : FALSE;
+  if (!$real || !is_file($real)) {
+    return t('No file found at %path — create the file first, then save.', ['%path' => $path]);
+  }
+  if (_acuity_encrypt_in_webroot($real)) {
+    return t('The path %path is inside the webroot and could be served directly over HTTP. Choose a location outside the webroot (e.g. a sibling directory to your Backdrop install).', ['%path' => $path]);
+  }
+  if ($path !== $current && substr($real, -4) !== '.key') {
+    return t('The key file name must end in .key, for example acuity_encrypt_key1.key.');
+  }
+  if (!is_readable($real)) {
+    return t('The file at %path exists but cannot be read by the web server. Check file permissions (try chmod 0440).', ['%path' => $path]);
+  }
+  if (!_acuity_encrypt_looks_like_key(trim((string) file_get_contents($real, FALSE, NULL, 0, 1024)))) {
+    return t('The file at %path does not contain a key. It should hold the key alone, on one line.', ['%path' => $path]);
+  }
+  return NULL;
+}
+
+/**
+ * Checks a key entered for private file storage.
+ *
+ * @return array|null
+ *   [form element name, error message], or NULL if it can be saved.
+ */
+function _acuity_encrypt_private_key_error(string $new_key, int $slot, bool $confirmed): ?array {
+  $realpath = _acuity_encrypt_private_key_realpath($slot);
+  $existing = $realpath && is_file($realpath) ? trim((string) file_get_contents($realpath)) : '';
+  if ($existing !== '' && ($new_key === '' || $new_key === $existing)) {
+    return NULL;
+  }
+  if (!_acuity_encrypt_private_dir_is_safe()) {
+    return ['private_key_value', t('The key was not saved: the private files directory is not set, or is inside the webroot. Move it outside the webroot first.')];
+  }
+  if ($new_key !== '' && strlen($new_key) < 32) {
+    return ['private_key_value', t('The key is too short. Use at least 32 random characters, or the Generate key button.')];
+  }
+  if ($existing !== '' && !$confirmed) {
+    return ['confirm_overwrite', t('A key is already saved here. Tick the confirmation checkbox to replace it — doing so will permanently make any data encrypted with the current key unreadable.')];
+  }
+  return NULL;
 }
 
 /**
@@ -49,37 +126,18 @@ function _acuity_encrypt_private_dir_is_safe(): bool {
  * Returns NULL if no key is configured.
  */
 function _acuity_encrypt_get_raw_key_for_display(): string|null {
-  global $settings;
-
   $slot = acuity_encrypt_active_slot();
-  $registry = acuity_encrypt_slots();
-
-  if (!empty($settings['acuity_encrypt_key' . $slot])) {
-    return $settings['acuity_encrypt_key' . $slot];
-  }
-
-  $info = $registry['slots'][$slot] ?? NULL;
-  if ($info === NULL) {
-    return NULL;
-  }
-
-  if ($info['storage'] === 'external_file') {
-    $path = $info['external_path'];
-    if (!empty($path) && is_readable($path)) {
-      return trim(file_get_contents($path)) ?: NULL;
+  $raw = _acuity_encrypt_get_raw_key($slot);
+  // An external path could point at any file the server can read, so show only
+  // what is plainly a key.
+  if ($raw !== NULL && empty($GLOBALS['settings']['acuity_encrypt_key' . $slot])) {
+    $info = acuity_encrypt_slots()['slots'][$slot];
+    if ($info['storage'] === 'external_file'
+        && (substr($info['external_path'], -4) !== '.key' || !_acuity_encrypt_looks_like_key($raw))) {
+      return NULL;
     }
-    return NULL;
   }
-
-  if ($info['storage'] === 'private_file') {
-    $realpath = backdrop_realpath('private://keys/acuity_encrypt_key' . $slot . '.key');
-    if ($realpath && is_readable($realpath)) {
-      return trim(file_get_contents($realpath)) ?: NULL;
-    }
-    return NULL;
-  }
-
-  return NULL;
+  return $raw;
 }
 
 // ── Reveal-key AJAX callback ──────────────────────────────────────────────────
@@ -94,7 +152,9 @@ function _acuity_encrypt_get_raw_key_for_display(): string|null {
  * serializes the return value.
  */
 function acuity_encrypt_reveal_key_callback(): array {
-  $token = isset($_GET['token']) ? $_GET['token'] : '';
+  backdrop_add_http_header('Cache-Control', 'no-store, private');
+
+  $token = isset($_POST['token']) && is_string($_POST['token']) ? $_POST['token'] : '';
   if (!backdrop_valid_token($token, 'acuity_encrypt_reveal_key')) {
     return ['error' => t('Invalid or expired request.')];
   }
@@ -104,6 +164,7 @@ function acuity_encrypt_reveal_key_callback(): array {
     return ['error' => t('No key available.')];
   }
 
+  watchdog('acuity_encrypt', 'The key for slot @slot was revealed.', ['@slot' => acuity_encrypt_active_slot()], WATCHDOG_NOTICE);
   return ['key' => $raw_key];
 }
 
@@ -118,7 +179,7 @@ function _acuity_encrypt_slot_storage_cells(int $slot_id, array $info): array {
     'private_file'  => t('Private files'),
     'external_file' => t('External file'),
   ];
-  $method_label = $method_labels[$info['storage']] ?? $info['storage'];
+  $method_label = $method_labels[$info['storage']] ?? check_plain($info['storage']);
 
   switch ($info['storage']) {
     case 'settings_php':
@@ -210,6 +271,24 @@ function acuity_encrypt_keys_overview(): array {
     ];
   }
 
+  if ($counts['plain'] > 0) {
+    $build['plain_warning'] = [
+      '#markup' => '<p class="messages warning">' . format_plural(
+        $counts['plain'],
+        '1 value in a field set to encrypt is still plain text in the database. Run the bulk action "Acuity Encrypt: encrypt existing field values" on the content, which covers older revisions too.',
+        '@count values in fields set to encrypt are still plain text in the database. Run the bulk action "Acuity Encrypt: encrypt existing field values" on the content, which covers older revisions too.'
+      ) . '</p>',
+    ];
+  }
+  foreach (array_keys($registry['slots']) as $slot_id) {
+    $raw = _acuity_encrypt_get_raw_key($slot_id);
+    if ($raw !== NULL && strlen($raw) < 32) {
+      $build['short_key_' . $slot_id] = [
+        '#markup' => '<p class="messages warning">' . t('The key in slot @id is shorter than 32 characters, so it could be guessed from a stolen database. Add a new slot with a generated key, set it active, and rotate.', ['@id' => $slot_id]) . '</p>',
+      ];
+    }
+  }
+
   $build['table'] = [
     '#theme'      => 'table',
     '#header'     => $header,
@@ -222,7 +301,7 @@ function acuity_encrypt_keys_overview(): array {
       . t('<strong>Active</strong> — all new encryptions use this slot. '
         . '<strong>In use</strong> — holds data; its key must remain configured. '
         . '<strong>Available</strong> — key configured, zero entries; safe to retire or reuse. '
-        . '"Encrypted entries" counts stored field values protected by the slot\'s key — one field on many nodes counts many entries, and revision copies are included. It is not a count of keys (each slot holds exactly one key).')
+        . '"Encrypted entries" counts stored field values protected by the slot\'s key — one field on many nodes counts many entries, and revision copies are included. Data other modules encrypt and keep in their own tables is not counted. It is not a count of keys (each slot holds exactly one key).')
       . '</p>',
   ];
 
@@ -253,6 +332,7 @@ function acuity_encrypt_admin_form(array $form, array &$_form_state): array {
 
   $key_available    = acuity_encrypt_key_available();
   $settings_php_key = !empty($settings['acuity_encrypt_key1']);
+  $active_slot      = acuity_encrypt_active_slot();
 
   // Attach admin JS + shared CSS.
   $form['#attached'] = [
@@ -263,7 +343,7 @@ function acuity_encrypt_admin_form(array $form, array &$_form_state): array {
   // ── Status banner ────────────────────────────────────────────────────────
 
   if ($key_available) {
-    $source      = $settings_php_key ? t('settings.php') : t('the configured key file');
+    $source      = !empty($settings['acuity_encrypt_key' . $active_slot]) ? t('settings.php') : t('the configured key file');
     $status_html = '<p class="messages status"><strong>' . t('Encryption is active.') . '</strong> '
       . t('A valid key was found in @source.', ['@source' => $source]) . '</p>';
   }
@@ -294,8 +374,8 @@ function acuity_encrypt_admin_form(array $form, array &$_form_state): array {
     ];
     $form['key_backup']['key_display'] = [
       '#markup' => '<div class="acuity-encrypt-wrap" data-key-url="'
-        . check_plain(url('admin/config/acuity-utils/acuity_encrypt/reveal-key', ['query' => ['token' => $token]]))
-        . '">'
+        . check_plain(url('admin/config/acuity-utils/acuity_encrypt/reveal-key'))
+        . '" data-key-token="' . check_plain($token) . '">'
         . '<span class="acuity-encrypt-masked">' . str_repeat('•', 40) . '</span>'
         . '<span class="acuity-encrypt-value" style="display:none;font-family:monospace;word-break:break-all"></span>'
         . '&nbsp;<button type="button" class="acuity-encrypt-reveal-btn button">'
@@ -525,9 +605,8 @@ function acuity_encrypt_admin_form(array $form, array &$_form_state): array {
         . t('File exists but cannot be read by the web server at <code>@path</code>. Check file permissions.', ['@path' => $external_path]) . '</p>';
     }
     else {
-      $webroot  = backdrop_realpath(BACKDROP_ROOT);
       $ext_real = realpath($external_path);
-      if ($ext_real && strpos($ext_real, $webroot) === 0) {
+      if (!$ext_real || _acuity_encrypt_in_webroot($ext_real)) {
         $ext_file_status_html = '<p class="acuity-status-missing">&#10007; '
           . t('Warning: the file at <code>@path</code> is inside the webroot and could be downloaded via a browser URL. Move it outside the webroot.', ['@path' => $external_path]) . '</p>';
       }
@@ -627,24 +706,9 @@ function acuity_encrypt_admin_settings_php_submit(array $_form, array &$_form_st
  * field blank) never requires confirmation.
  */
 function acuity_encrypt_admin_private_file_validate(array $_form, array &$form_state): void {
-  $new_key = trim($form_state['values']['private_key_value'] ?? '');
-  if ($new_key === '') {
-    return;
-  }
-
-  $realpath = _acuity_encrypt_private_key_realpath();
-  if (!$realpath || !file_exists($realpath)) {
-    return;
-  }
-
-  $existing_key = trim((string) file_get_contents($realpath));
-  if ($existing_key === '' || $existing_key === $new_key) {
-    return;
-  }
-
-  if (empty($form_state['values']['confirm_overwrite'])) {
-    form_set_error('section_private_file][confirm_overwrite',
-      t('A key is already saved here. Tick the confirmation checkbox to replace it — doing so will permanently make any data encrypted with the current key unreadable.'));
+  $error = _acuity_encrypt_private_key_error(trim($form_state['values']['private_key_value'] ?? ''), 1, !empty($form_state['values']['confirm_overwrite']));
+  if ($error) {
+    form_set_error('section_private_file][' . $error[0], $error[1]);
   }
 }
 
@@ -654,39 +718,17 @@ function acuity_encrypt_admin_private_file_validate(array $_form, array &$form_s
 function acuity_encrypt_admin_private_file_submit(array $_form, array &$form_state): void {
   _acuity_encrypt_registry_set_slot(1, ['storage' => 'private_file', 'external_path' => '']);
 
-  _acuity_encrypt_save_private_key($form_state['values']['private_key_value'] ?? '');
+  _acuity_encrypt_save_private_key(trim($form_state['values']['private_key_value'] ?? ''));
 }
 
 /**
  * Validate: external file path must exist and be readable.
  */
 function acuity_encrypt_admin_external_file_validate(array $_form, array &$form_state): void {
-  $path = trim($form_state['values']['external_file_path'] ?? '');
-
-  if (empty($path)) {
-    form_set_error('section_external_file][external_file_path',
-      t('Please enter the full path to your key file.'));
-    return;
-  }
-  if (!file_exists($path)) {
-    form_set_error('section_external_file][external_file_path',
-      t('No file found at %path — create the file first, then save.', ['%path' => $path]));
-    return;
-  }
-  if (!is_readable($path)) {
-    form_set_error('section_external_file][external_file_path',
-      t('The file at %path exists but cannot be read by the web server. Check file permissions (try chmod 0440).', ['%path' => $path]));
-    return;
-  }
-
-  // Hard-block paths inside the webroot: if the web server config ever
-  // changes (or a .htaccess/nginx rule is missing), a key file inside the
-  // webroot is directly downloadable via a browser URL.
-  $webroot  = backdrop_realpath(BACKDROP_ROOT);
-  $ext_real = realpath($path);
-  if ($webroot && $ext_real && strpos($ext_real, $webroot) === 0) {
-    form_set_error('section_external_file][external_file_path',
-      t('The path %path is inside the webroot and could be served directly over HTTP. Choose a location outside the webroot (e.g. a sibling directory to your Backdrop install).', ['%path' => $path]));
+  $current = acuity_encrypt_slots()['slots'][1]['external_path'] ?? '';
+  $error = _acuity_encrypt_external_path_error(trim($form_state['values']['external_file_path'] ?? ''), $current);
+  if ($error) {
+    form_set_error('section_external_file][external_file_path', $error);
   }
 }
 
@@ -839,34 +881,17 @@ function acuity_encrypt_slot_form_validate(array $form, array &$form_state): voi
   $slot_id = $form_state['slot_id'];
 
   if ($values['storage'] === 'external_file') {
-    $path = trim($values['external_path']);
-    if ($path === '') {
-      form_set_error('external_path', t('Enter the full path to the key file.'));
-      return;
-    }
-    if (!file_exists($path)) {
-      form_set_error('external_path', t('No file found at %path — create the file first.', ['%path' => $path]));
-      return;
-    }
-    if (!is_readable($path)) {
-      form_set_error('external_path', t('The file at %path cannot be read by the web server.', ['%path' => $path]));
-      return;
-    }
-    $webroot = backdrop_realpath(BACKDROP_ROOT);
-    $real = realpath($path);
-    if ($webroot && $real && strpos($real, $webroot) === 0) {
-      form_set_error('external_path', t('The path %path is inside the webroot and could be served over HTTP. Choose a location outside the webroot.', ['%path' => $path]));
+    $current = acuity_encrypt_slots()['slots'][$slot_id]['external_path'] ?? '';
+    $error = _acuity_encrypt_external_path_error(trim($values['external_path']), $current);
+    if ($error) {
+      form_set_error('external_path', $error);
     }
   }
 
   if ($values['storage'] === 'private_file') {
-    $new_key = trim($values['private_key_value'] ?? '');
-    $realpath = _acuity_encrypt_private_key_realpath($slot_id);
-    if ($new_key !== '' && $realpath && file_exists($realpath)) {
-      $existing = trim((string) file_get_contents($realpath));
-      if ($existing !== '' && $existing !== $new_key && empty($values['confirm_overwrite'])) {
-        form_set_error('confirm_overwrite', t('A key is already saved for this slot. Tick the confirmation checkbox to replace it.'));
-      }
+    $error = _acuity_encrypt_private_key_error(trim($values['private_key_value'] ?? ''), $slot_id, !empty($values['confirm_overwrite']));
+    if ($error) {
+      form_set_error($error[0], $error[1]);
     }
   }
 }
@@ -985,8 +1010,16 @@ function _acuity_encrypt_save_private_key(string $key_value, int $slot = 1): voi
     $auto_generated = TRUE;
   }
 
+  // Never readable by other accounts on the server, even briefly. An existing
+  // key file is read-only, so it has to be made writable to be replaced.
   $dir_real = backdrop_realpath($dir);
-  if (!$dir_real || file_put_contents($dir_real . '/' . $filename, $key_value) === FALSE) {
+  if ($key_exists) {
+    @chmod($existing_path, 0600);
+  }
+  $umask = umask(0077);
+  $written = $dir_real && file_put_contents($dir_real . '/' . $filename, $key_value) !== FALSE;
+  umask($umask);
+  if (!$written) {
     backdrop_set_message(t('Failed to write the key file. Check the private files directory is writable.'), 'error');
     return;
   }

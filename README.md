@@ -19,8 +19,9 @@ As a beta release, the encryption core, field widget/formatters, key slot manage
 * **WYSIWYG support:** Long text fields retain full CKEditor support behind a "Reveal to edit" overlay mask.
 * **Encrypted-length guard:** Encryption inflates storage (~1.34 × plaintext + ~45 characters). The widget shows the effective limit, caps input, and byte-validates on submit; programmatic saves that would overflow the column are blocked with a clear exception instead of silently truncating into undecryptable data.
 * **Permission-gated decryption:** Values decrypt on load only for users with `view encrypted fields`. For those users Views, tokens, and Rules receive plaintext automatically; for everyone else the ciphertext stays in place - this module's widget and formatters render a mask, and core formatters render harmless ciphertext (fail closed). Unprivileged machine contexts (cron search indexing, anonymous-triggered emails) therefore see ciphertext: encrypted fields are deliberately **not searchable**, and no plaintext ever reaches the search index.
-* **No plaintext in the display/render caches:** Persistent entity/field caching is automatically disabled for any bundle containing an encrypted field, so decrypted values are never written to `cache_entity_*` / `cache_field` database tables when content is *viewed* - a database dump exposes ciphertext only. (One known, narrow exception is tracked for a future release: an authorised user's *edit* form can be written to the `cache_form` table if that form also contains an AJAX element such as a file/image field. See "Threat model" below.)
-* **VBO bulk encryption:** Views Bulk Operations action to encrypt existing plain text values in one batch.
+* **No plaintext in the display/render caches:** Persistent entity/field caching is automatically disabled for any bundle containing an encrypted field, so decrypted values are never written to `cache_entity_*` / `cache_field` database tables when content is *viewed* - a database dump exposes ciphertext only. Edit forms and node previews that Backdrop stores while you work hold encrypted values too, and Views' time-based cache is skipped for users who can see encrypted fields.
+* **No key, no save:** if the encryption key is missing, encrypted fields are locked and a save that would store plain text is refused.
+* **VBO bulk encryption:** Views Bulk Operations action to encrypt existing plain text values in one batch, older revisions included.
 * **VBO field copy (safety net):** Views Bulk Operations action to copy one text field's values into another in batch - back up a plaintext field to a temporary field before encrypting the original, and restore in the other direction if needed by swapping source and destination.
 * **Public API:** `acuity_encrypt_encrypt()` / `acuity_encrypt_decrypt()`, plus `_with_key()` variants for caller-supplied 32-byte keys (used by `acuity_secure_link` for token-derived per-link encryption).
 * **GDPR / UK DPA / Data (Use and Access) Act (DUAA):** Database dumps without the key expose no sensitive personal data.
@@ -100,7 +101,7 @@ For the real switch you normally do not keep two fields - you encrypt the field 
 
 Two entity actions ship with this module (both need the Views Bulk Operations module and a View with a VBO field):
 
-**Acuity Encrypt: encrypt existing field values** - resaves each selected entity so the presave hook encrypts any plaintext in fields using the Acuity Encrypt widget. Already-encrypted values are skipped, and fields with ordinary widgets are never touched. Use it after switching an existing field's widget to encrypt its historical data in place.
+**Acuity Encrypt: encrypt existing field values** - resaves each selected entity so the presave hook encrypts any plaintext in fields using the Acuity Encrypt widget. Plain text left in older revisions is encrypted as well. Already-encrypted values are skipped, and fields with ordinary widgets are never touched. Use it after switching an existing field's widget to encrypt its historical data in place.
 
 **Acuity Encrypt: copy field value to another field** - copies one text field's values into another for every selected row. Designed as the safety net around encryption migrations (see the walkthrough above), but it is a general field-to-field copy:
 
@@ -112,6 +113,10 @@ Two entity actions ship with this module (both need the Views Bulk Operations mo
 
 Both actions update each saved entity's *changed* timestamp. Neither can encrypt a narrower set than "every encrypt-widget field on the entity" - any save encrypts them all by design, so per-field migration control comes from switching one field's widget at a time.
 
+## Key Files
+
+An external key file must be outside the webroot, have a name ending in `.key`, and hold the key alone on one line. Typed keys must be at least 32 characters. Private file storage is refused if the private files directory is inside the webroot.
+
 ## Key Rotation
 
 Rotation moves all encrypted data from one key to another with no downtime:
@@ -119,7 +124,7 @@ Rotation moves all encrypted data from one key to another with no downtime:
 1. **Add a new slot** - View keys tab → *Add key slot*, with its own storage method.
 2. **Set it active** - new encryptions immediately use the new slot; existing data stays readable because every ciphertext carries its slot id.
 3. **Hard Rotate** - a batch re-encrypts every old-slot value (revisions included) under the active slot.
-4. When the old slot shows **Available** (zero entries), retire its key.
+4. When the old slot shows **Available** (zero entries), retire its key. The count covers every text field, but not data other modules encrypt through the API and keep in their own tables, so check those first.
 
 The slot table shows live "encrypted entries" counts - stored field values including revision copies, not a count of keys. Never delete a key while its slot shows **In use** or **Missing**.
 
@@ -169,20 +174,6 @@ What it deliberately does **not** protect against, by design:
 * **The server seeing plaintext during normal operation.** When an authorised user views or edits content, plaintext exists transiently in server memory, in the rendered HTML sent to that user, and in the POST body when they save.
 * **Hiding data from your own administrators.** Anyone with the key and the `view encrypted fields` permission - including site admins - can read every encrypted value. There is no per-user secret.
 
-### Caveat - edit forms and the form cache (known, tracked)
-
-There is one known place where an authorised user's **edit** form can put plaintext into the database briefly. It is disclosed here in full rather than glossed over.
-
-When an authorised user opens a node edit form, the field is decrypted so they can edit it. If that same form also contains an **AJAX element - most commonly a file or image field** (their upload buttons use AJAX) - Backdrop caches the in-progress form to the `tempstore` database table so the AJAX callback can rebuild it. That cached copy includes the decrypted field value. The entry:
-
-* only exists for forms that mix an encrypted field with an AJAX/file field;
-* holds only the value that same user is already authorised to read;
-* is removed automatically after its expiry (default ~6 hours).
-
-It is a genuine at-rest exposure, but a narrow and transient one - a database dump would have to be taken during that window, while that specific form is open. **We investigated simply disabling the form cache; that is not viable - it would break the AJAX/file-upload elements whose presence is the only reason the caching happens.** The correct fix (keeping plaintext out of the cache entirely) is designed and on the roadmap for a release shortly after this beta.
-
-**If this window is unacceptable for your data, you can reduce it now** by shortening the form cache lifetime in `settings.php`, e.g. `$settings['form_cache_expiration'] = 300;` (5 minutes), and/or by keeping encrypted fields on content types that do not also carry file/image fields until the fix ships.
-
 **If you are storing information that must remain secret even from the server operator or a server-level compromise** - the classic examples being passwords/secrets a user should be able to store but nobody else (not even an admin) should ever read, or messages only the intended recipient may open - then you need **true end-to-end encryption**, where the decryption key is held by the user (a passphrase or client-held key) and the server never has it. That is a fundamentally different model with hard trade-offs: no server-side display, search, tokens, or Views output; no key rotation the server can perform; and no recovery if the user loses their passphrase (the data is simply gone). Because those trade-offs conflict with everything this module is designed to do, **E2E is explicitly out of scope here.**
 
 We consider a dedicated E2E / zero-knowledge module a genuine but **fringe/edge-case** request. If you have a concrete need for it, we will consider building it as a separate module - please [open an issue](https://github.com/backdrop-contrib/acuity_encrypt/issues) to discuss - but note that, as specialised bespoke work outside this module's remit, such development **may be chargeable**.
@@ -212,6 +203,12 @@ Ciphertext wire format: `enc{slot}:base64( iv[12] . tag[16] . ciphertext )`
 
 Bugs and feature requests should be reported in the Issue Queue: https://github.com/backdrop-contrib/acuity_encrypt/issues
 
+## Security
+
+Reviewed on 1 January 2027 for the kinds of vulnerability reported in the Drupal security advisories of 7 October to 21 December 2026. Those advisories were for Drupal and do not apply to Backdrop directly; this module was checked for the same classes of mistake.
+
+Please report security issues privately to security@backdropcms.org, not in the issue queue.
+
 ## Current Maintainer(s)
 - Steve Moorhouse (albanycomputers) (https://github.com/albanycomputers)
 - Additional maintainers and contributors welcome.
@@ -228,9 +225,14 @@ The following are on the roadmap but not yet implemented:
 
 ## Credits
 - Steve Moorhouse - Zulip (DrAlbany)
-- Assisted by AI.
 
 - Current development is sponsored by [Albany Computer Services](https://www.albany-computers.co.uk), providers of computer support, [web design](https://www.albanywebdesign.co.uk), and [web hosting](https://www.albany-hosting.co.uk).
+
+## Notes About Use of AI
+
+This module was developed with significant help from AI tools, which were used to write code, plan features and test. The maintainer directs the work, and reviews the code and tries it on real sites before a full release. Alpha and beta versions are for testing, and may not have been fully reviewed yet.
+
+Please look over the code and tell us about anything odd, or anywhere it doesn't follow Backdrop best practice. Issues and pull requests are welcome.
 
 ## License
 This project is GPL v2 or later software. See the LICENSE.txt file in this directory for complete text.

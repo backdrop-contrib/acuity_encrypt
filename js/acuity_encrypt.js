@@ -25,7 +25,7 @@
           // it on demand the first time "Reveal key" is clicked.
           if (keyUrl && !$value.data('loaded')) {
             $btn.prop('disabled', true);
-            $.getJSON(keyUrl).done(function (response) {
+            $.post(keyUrl, { token: $wrap.data('key-token') }, null, 'json').done(function (response) {
               if (response && response.key) {
                 $value.text(response.key).data('loaded', true);
                 $masked.attr('aria-hidden', 'true').hide();

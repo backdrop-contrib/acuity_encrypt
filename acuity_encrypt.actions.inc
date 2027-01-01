@@ -82,6 +82,50 @@ function acuity_encrypt_encrypt_fields_action(object $entity, array $context): v
   }
 
   $entity->save();
+  _acuity_encrypt_encrypt_revisions($entity_type, $entity);
+}
+
+/**
+ * Encrypts plaintext left in an entity's older revisions.
+ *
+ * Saving the entity only writes its current revision.
+ */
+function _acuity_encrypt_encrypt_revisions(string $entity_type, object $entity): void {
+  list($entity_id, , $bundle) = entity_extract_ids($entity_type, $entity);
+  foreach (acuity_encrypt_encrypted_field_map() as $field_name => $info) {
+    $table = 'field_revision_' . $field_name;
+    if (!in_array($bundle, $info['bundles'][$entity_type] ?? [], TRUE) || !db_table_exists($table)) {
+      continue;
+    }
+    $rows = db_select($table, 't')->fields('t')
+      ->condition('entity_type', $entity_type)
+      ->condition('entity_id', $entity_id)
+      ->execute();
+    foreach ($rows as $row) {
+      $updates = [];
+      foreach ($info['columns'] as $column) {
+        $value = (string) $row->{$column};
+        if ($value === '' || acuity_encrypt_is_encrypted($value)) {
+          continue;
+        }
+        $encrypted = acuity_encrypt_encrypt($value);
+        if ($encrypted === FALSE || ($info['max_length'] && strlen($encrypted) > $info['max_length'])) {
+          watchdog('acuity_encrypt', 'A value of @field in revision @rev of @type @id could not be encrypted and is still plain text.', [
+            '@field' => $field_name, '@rev' => $row->revision_id, '@type' => $entity_type, '@id' => $entity_id,
+          ], WATCHDOG_ERROR);
+          continue;
+        }
+        $updates[$column] = $encrypted;
+      }
+      if ($updates) {
+        $update = db_update($table)->fields($updates);
+        foreach (['entity_type', 'entity_id', 'revision_id', 'deleted', 'delta', 'language'] as $key) {
+          $update->condition($key, $row->{$key});
+        }
+        $update->execute();
+      }
+    }
+  }
 }
 
 // ── Copy action: configuration form ──────────────────────────────────────────
@@ -290,6 +334,15 @@ function acuity_encrypt_copy_field_action(object $entity, array $context): void 
     watchdog('acuity_encrypt',
       'Copy skipped for @type !id: @source and/or @dest is not attached to bundle %bundle.',
       $log_args + ['%bundle' => $bundle], WATCHDOG_NOTICE);
+    return;
+  }
+
+  // The acting user needs access to both fields, as on the edit form.
+  if (!field_access('view', field_info_field($source), $entity_type, $entity)
+      || !field_access('edit', field_info_field($dest), $entity_type, $entity)) {
+    watchdog('acuity_encrypt',
+      'Copy skipped for @type !id: no access to @source and/or @dest.',
+      $log_args, WATCHDOG_WARNING);
     return;
   }
 

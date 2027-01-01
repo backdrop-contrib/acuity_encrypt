@@ -79,8 +79,16 @@ function acuity_encrypt_field_widget_info(): array {
  */
 function acuity_encrypt_field_widget_form(array &$_form, array &$_form_state, array $field, array $instance, string $_langcode, array $items, int $delta, array $element): array {
   $stored   = isset($items[$delta]['value']) ? $items[$delta]['value'] : '';
-  $has_data = $stored !== '';
-  $can_view = user_access('view encrypted fields');
+  $stored_summary = isset($items[$delta]['summary']) ? $items[$delta]['summary'] : '';
+  $has_data = $stored !== '' || $stored_summary !== '';
+  $has_key  = acuity_encrypt_key_available();
+
+  // Locked when the user may not see the value, when it cannot be decrypted
+  // (editing would save the ciphertext as if it were the value), or when there
+  // is no key to encrypt what they enter.
+  $can_view = user_access('view encrypted fields') && $has_key
+    && _acuity_encrypt_can_open($stored) && _acuity_encrypt_can_open($stored_summary);
+  $locked = $has_data ? !$can_view : !$has_key;
   $is_long  = in_array($field['type'], ['text_long', 'text_with_summary'], TRUE);
   $rows     = !empty($instance['widget']['settings']['rows']) ? (int) $instance['widget']['settings']['rows'] : 5;
   $format   = isset($items[$delta]['format']) ? $items[$delta]['format'] : NULL;
@@ -93,7 +101,7 @@ function acuity_encrypt_field_widget_form(array &$_form, array &$_form_state, ar
     // Unauthorised user with existing data: preserve value+format (and
     // summary) as hidden value elements so they pass through the form
     // submission unchanged.
-    if ($has_data && !$can_view) {
+    if ($locked) {
       $element['value'] = ['#type' => 'value', '#value' => $stored];
       $element['format'] = ['#type' => 'value', '#value' => $format];
       if ($field['type'] === 'text_with_summary') {
@@ -107,19 +115,23 @@ function acuity_encrypt_field_widget_form(array &$_form, array &$_form_state, ar
           . '<label>' . check_plain($element['#title']) . '</label>'
           . '<span class="acuity-widget-mask-display form-text">••••••••</span>'
           . '&nbsp;<span class="description">'
-          . t('Encrypted — you do not have permission to view or edit this field.')
+          . _acuity_encrypt_locked_reason()
           . '</span>'
           . '</div>',
         '#weight' => -1,
         '#attached' => ['css' => [$module_path . '/css/acuity_encrypt.css']],
       ];
+      $element['#element_validate'][] = 'acuity_encrypt_widget_locked_validate';
       return $element;
     }
 
     // Authorised user or empty field: use text_format so CKEditor wires up.
     // Mirror what the core text widget does (text_field_widget_form).
     $element['#type']          = 'text_format';
-    $element['#default_value'] = $stored;
+    // Sealed until after the form cache has taken its copy of the form.
+    $element['#default_value'] = _acuity_encrypt_seal($stored);
+    $element['#process'] = array_merge(['acuity_encrypt_widget_process'], element_info_property('text_format', '#process', []));
+    $element['#element_validate'][] = 'acuity_encrypt_widget_long_validate';
     $element['#format']        = $format;
     $element['#base_type']     = 'textarea';
     $element['#rows']          = $rows;
@@ -136,11 +148,12 @@ function acuity_encrypt_field_widget_form(array &$_form, array &$_form_state, ar
     // data, the summary sits inside the overlay wrapper below, so it is
     // masked and revealed together with the main value.
     if ($field['type'] === 'text_with_summary') {
-      $summary = isset($items[$delta]['summary']) ? $items[$delta]['summary'] : NULL;
+      $summary = _acuity_encrypt_seal($stored_summary);
       $display_summary = !empty($summary) || !empty($instance['settings']['display_summary']);
       $element['summary'] = [
         '#type'          => $display_summary ? 'textarea' : 'value',
         '#default_value' => $summary,
+        '#value_callback' => 'acuity_encrypt_widget_value',
         '#title'         => t('Summary'),
         '#rows'          => !empty($instance['widget']['settings']['summary_rows']) ? (int) $instance['widget']['settings']['summary_rows'] : 5,
         '#description'   => t('Leave blank to use trimmed value of full text as the summary.'),
@@ -192,7 +205,8 @@ function acuity_encrypt_field_widget_form(array &$_form, array &$_form_state, ar
     '#description'   => trim(($element['#description'] ? $element['#description'] . ' ' : '')
       . t('Encrypted field — maximum @count characters (fewer if using accented or non-Latin characters).', ['@count' => $plain_limit])),
     '#required'      => $element['#required'],
-    '#default_value' => $stored,
+    '#default_value' => _acuity_encrypt_seal($stored),
+    '#value_callback' => 'acuity_encrypt_widget_value',
     '#size'          => 60,
     '#maxlength'     => min($max_length, max(1, $plain_limit)),
     '#attributes'    => ['class' => ['text-full']],
@@ -201,26 +215,27 @@ function acuity_encrypt_field_widget_form(array &$_form, array &$_form_state, ar
   ];
 
   // Empty field — show the real input unmasked.
-  if (!$has_data) {
+  if (!$has_data && !$locked) {
     return $element;
   }
 
   $element['value']['#attached']['js'][]  = $module_path . '/js/acuity_encrypt.js';
   $element['value']['#attached']['css'][] = $module_path . '/css/acuity_encrypt.css';
 
-  // Unauthorised user: replace with value element so plaintext never hits DOM.
-  if (!$can_view) {
+  // Locked: replace with value element so plaintext never hits DOM.
+  if ($locked) {
     $element['value'] = ['#type' => 'value', '#value' => $stored];
     $element['acuity_locked'] = [
       '#markup' => '<div class="form-item acuity-encrypt-locked">'
         . '<label>' . check_plain($element['#title']) . '</label>'
         . '<span class="acuity-widget-mask-display form-text">••••••••</span>'
         . '&nbsp;<span class="description">'
-        . t('Encrypted — you do not have permission to view or edit this field.')
+        . _acuity_encrypt_locked_reason()
         . '</span>'
         . '</div>',
       '#weight' => -1,
     ];
+    $element['#element_validate'][] = 'acuity_encrypt_widget_locked_validate';
     return $element;
   }
 
@@ -256,6 +271,10 @@ function acuity_encrypt_widget_length_validate(array $element, array &$form_stat
   if ($value === '') {
     return;
   }
+  if (acuity_encrypt_is_encrypted($value)) {
+    _acuity_encrypt_refuse_ciphertext($element);
+    return;
+  }
   $limit = (int) $element['#acuity_encrypt_max_bytes'];
   if (strlen($value) > $limit) {
     form_error($element, t(
@@ -263,6 +282,190 @@ function acuity_encrypt_widget_length_validate(array $element, array &$form_stat
       ['%title' => $element['#title'], '@limit' => $limit, '@actual' => strlen($value)]
     ));
   }
+}
+
+/**
+ * Element validate for long text: refuse pasted ciphertext.
+ */
+function acuity_encrypt_widget_long_validate(array $element, array &$form_state): void {
+  foreach (['value', 'summary'] as $column) {
+    if (isset($element[$column]['#value']) && acuity_encrypt_is_encrypted((string) $element[$column]['#value'])) {
+      _acuity_encrypt_refuse_ciphertext($element[$column]);
+    }
+  }
+}
+
+/**
+ * Sets the error for typed text that looks like an encrypted value.
+ *
+ * It would be stored as it is, and decrypted for the next authorised viewer.
+ */
+function _acuity_encrypt_refuse_ciphertext(array $element): void {
+  form_error($element, t('This looks like an already encrypted value. Enter the original text instead.'));
+}
+
+/**
+ * Element validate for a locked field: never save readable text without a key.
+ */
+function acuity_encrypt_widget_locked_validate(array $element, array &$form_state): void {
+  if (acuity_encrypt_key_available()) {
+    return;
+  }
+  foreach (['value', 'summary'] as $column) {
+    $value = (string) ($element[$column]['#value'] ?? '');
+    if ($value !== '' && !acuity_encrypt_is_encrypted($value)) {
+      form_error($element, t('This cannot be saved: a field is set to be encrypted, but the encryption key is missing. Ask an administrator to restore it.'));
+      return;
+    }
+  }
+}
+
+/**
+ * Returns the explanation shown in place of a locked field.
+ */
+function _acuity_encrypt_locked_reason(): string {
+  if (!acuity_encrypt_key_available()) {
+    return t('This field cannot be edited because the encryption key is missing.');
+  }
+  return user_access('view encrypted fields')
+    ? t('This value could not be decrypted. Check that its encryption key is configured.')
+    : t('Encrypted — you do not have permission to view or edit this field.');
+}
+
+// ── Keeping decrypted text out of the form cache ──────────────────────────────
+//
+// Forms with an AJAX element, such as an image upload, are stored in the
+// tempstore table, and so are node previews. The widget therefore hands the
+// form encrypted default values and decrypts them while the form is being
+// processed, which is after the stored copy is taken. The entity held in
+// $form_state is re-encrypted before it can be stored.
+
+/**
+ * Encrypts text for the form cache. Empty and encrypted values are unchanged.
+ */
+function _acuity_encrypt_seal(string $value): string {
+  if ($value === '' || acuity_encrypt_is_encrypted($value)) {
+    return $value;
+  }
+  $sealed = acuity_encrypt_encrypt($value);
+  return $sealed === FALSE ? $value : $sealed;
+}
+
+/**
+ * Returns the readable form of a value, or the value itself if it has none.
+ */
+function _acuity_encrypt_open(string $value): string {
+  if (acuity_encrypt_is_encrypted($value)) {
+    $plain = acuity_encrypt_decrypt($value);
+    return $plain === FALSE ? $value : $plain;
+  }
+  return $value;
+}
+
+/**
+ * Returns TRUE if a value is readable or can be decrypted.
+ */
+function _acuity_encrypt_can_open(string $value): bool {
+  return !acuity_encrypt_is_encrypted($value) || acuity_encrypt_decrypt($value) !== FALSE;
+}
+
+/**
+ * Form API #value_callback: decrypts the default value of a text element.
+ */
+function acuity_encrypt_widget_value(array $element, $input = FALSE, array &$form_state = []) {
+  if ($input === FALSE) {
+    return _acuity_encrypt_open((string) ($element['#default_value'] ?? ''));
+  }
+  // As form_type_textfield_value() and form_type_textarea_value().
+  return is_scalar($input) ? (string) $input : '';
+}
+
+/**
+ * Form API #process: decrypts the default value of a formatted text element.
+ */
+function acuity_encrypt_widget_process(array $element, array &$form_state, array $form): array {
+  $element['#default_value'] = _acuity_encrypt_open((string) ($element['#default_value'] ?? ''));
+  return $element;
+}
+
+/**
+ * Re-encrypts an entity's encrypted fields in memory.
+ *
+ * The sanitized copies are dropped, as they hold the same text.
+ */
+function _acuity_encrypt_seal_entity(string $entity_type, object $entity): void {
+  list(, , $bundle) = entity_extract_ids($entity_type, $entity);
+  foreach (field_info_instances($entity_type, $bundle) as $field_name => $instance) {
+    if ($instance['widget']['type'] !== 'acuity_encrypt_widget' || empty($entity->{$field_name})) {
+      continue;
+    }
+    foreach ($entity->{$field_name} as $langcode => $items) {
+      foreach ($items as $delta => $item) {
+        if (!is_array($item)) {
+          continue;
+        }
+        foreach (['value', 'summary'] as $column) {
+          if (isset($item[$column])) {
+            $item[$column] = _acuity_encrypt_seal((string) $item[$column]);
+          }
+        }
+        unset($item['safe_value'], $item['safe_summary'], $item['acuity_encrypt_decrypted']);
+        $entity->{$field_name}[$langcode][$delta] = $item;
+      }
+    }
+  }
+}
+
+/**
+ * Implements hook_field_attach_form().
+ */
+function acuity_encrypt_field_attach_form($entity_type, $entity, &$form, &$form_state, $langcode): void {
+  if (!empty($form_state['rebuild'])) {
+    // A rebuilt form is stored before it is processed, so seal it now.
+    _acuity_encrypt_seal_entity($entity_type, $entity);
+  }
+  else {
+    // 'temporary' is never stored with the form.
+    $form_state['temporary']['acuity_encrypt'][] = [$entity_type, $entity];
+  }
+}
+
+/**
+ * Implements hook_form_alter().
+ */
+function acuity_encrypt_form_alter(&$form, &$form_state, $form_id): void {
+  if (!empty($form_state['temporary']['acuity_encrypt'])) {
+    $form['#after_build'][] = 'acuity_encrypt_form_after_build';
+  }
+}
+
+/**
+ * Form API #after_build: seals entities if the form is about to be stored.
+ */
+function acuity_encrypt_form_after_build(array $form, array &$form_state): array {
+  if (!empty($form_state['cache'])) {
+    foreach ($form_state['temporary']['acuity_encrypt'] ?? [] as list($entity_type, $entity)) {
+      _acuity_encrypt_seal_entity($entity_type, $entity);
+      // The object may also be in the static cache. Let other code on this
+      // page load its own copy.
+      list($id) = entity_extract_ids($entity_type, $entity);
+      $controller = entity_get_controller($entity_type);
+      if ($id && $controller && method_exists($controller, 'resetStaticCache')) {
+        $controller->resetStaticCache([$id]);
+      }
+    }
+  }
+  return $form;
+}
+
+/**
+ * Implements hook_field_attach_submit().
+ *
+ * Submitted values are copied to the entity here. Encrypting them at once,
+ * rather than on save, keeps them out of node previews and rebuilt forms.
+ */
+function acuity_encrypt_field_attach_submit($entity_type, $entity, $form, &$form_state): void {
+  _acuity_encrypt_seal_entity($entity_type, $entity);
 }
 
 // ── Display formatters ────────────────────────────────────────────────────────
@@ -392,6 +595,11 @@ function acuity_encrypt_field_formatter_view(string $_entity_type, object $_enti
   }
 
   foreach ($items as $delta => $item) {
+    // Previews arrive still encrypted, as they do not pass through the load
+    // hook.
+    if ($can_view) {
+      _acuity_encrypt_open_item($item, $_langcode);
+    }
     $value = isset($item['value']) ? $item['value'] : '';
 
     // Fail closed: no permission, or the value is still ciphertext (key
@@ -489,10 +697,6 @@ function acuity_encrypt_field_formatter_view(string $_entity_type, object $_enti
  * on sites that load many entities of the same type.
  */
 function acuity_encrypt_field_attach_load(string $entity_type, array $entities, $_age, array $_options): void {
-  if (!acuity_encrypt_key_available()) {
-    return;
-  }
-
   // Permission gate: decrypt only for users allowed to see plaintext.
   // Everyone else keeps ciphertext in the entity — core formatters render
   // ciphertext, this module's widget/formatters render a mask (fail closed).
@@ -526,45 +730,44 @@ function acuity_encrypt_field_attach_load(string $entity_type, array $entities, 
       }
       foreach ($entity->{$field_name} as $langcode => &$lang_items) {
         foreach ($lang_items as &$item) {
-          if (!empty($item['value']) && acuity_encrypt_is_encrypted($item['value'])) {
-            $plain = acuity_encrypt_decrypt($item['value']);
-            if ($plain !== FALSE) {
-              $item['value'] = $plain;
-              // Mark the item as decrypted-from-ciphertext so the reveal
-              // formatter can distinguish it from a value that is still
-              // plaintext at rest (mid-migration) and must NOT be masked —
-              // masking plaintext would falsely suggest at-rest encryption.
-              $item['acuity_encrypt_decrypted'] = TRUE;
-              // Recompute safe_value so the text formatter and other consumers
-              // get plaintext, not the ciphertext that hook_field_load() saw.
-              // Plain fields (no text processing, empty format) get
-              // check_plain — mirroring text module's _text_sanitize().
-              if (!empty($item['format'])) {
-                $item['safe_value'] = check_markup($item['value'], $item['format'], $langcode, FALSE);
-              }
-              elseif (isset($item['safe_value'])) {
-                $item['safe_value'] = check_plain($item['value']);
-              }
-            }
-          }
-          if ($field_type === 'text_with_summary'
-              && !empty($item['summary'])
-              && acuity_encrypt_is_encrypted($item['summary'])) {
-            $plain = acuity_encrypt_decrypt($item['summary']);
-            if ($plain !== FALSE) {
-              $item['summary'] = $plain;
-              if (!empty($item['format'])) {
-                $item['safe_summary'] = check_markup($item['summary'], $item['format'], $langcode, FALSE);
-              }
-              elseif (isset($item['safe_summary'])) {
-                $item['safe_summary'] = check_plain($item['summary']);
-              }
-            }
-          }
+          _acuity_encrypt_open_item($item, $langcode);
         }
         unset($item);
       }
       unset($lang_items);
+    }
+  }
+}
+
+/**
+ * Decrypts one field item in place, if its key is available.
+ */
+function _acuity_encrypt_open_item(array &$item, string $langcode): void {
+  foreach (['value', 'summary'] as $column) {
+    if (empty($item[$column]) || !acuity_encrypt_is_encrypted($item[$column])) {
+      continue;
+    }
+    $plain = acuity_encrypt_decrypt($item[$column]);
+    if ($plain === FALSE) {
+      continue;
+    }
+    $item[$column] = $plain;
+    if ($column === 'value') {
+      // Mark the item as decrypted-from-ciphertext so the reveal formatter can
+      // distinguish it from a value that is still plaintext at rest
+      // (mid-migration) and must NOT be masked — masking plaintext would
+      // falsely suggest at-rest encryption.
+      $item['acuity_encrypt_decrypted'] = TRUE;
+    }
+    // Recompute the sanitized copy so the text formatter and other consumers
+    // get plaintext, not the ciphertext that hook_field_load() saw. Plain
+    // fields (no text processing, empty format) get check_plain — mirroring
+    // text module's _text_sanitize().
+    if (!empty($item['format'])) {
+      $item['safe_' . $column] = check_markup($plain, $item['format'], $langcode, FALSE);
+    }
+    elseif (isset($item['safe_' . $column])) {
+      $item['safe_' . $column] = check_plain($plain);
     }
   }
 }
@@ -577,17 +780,11 @@ function acuity_encrypt_field_attach_load(string $entity_type, array $entities, 
  * Encrypts values for any field instance using the acuity_encrypt_widget
  * before the entity is written to the database. Already-encrypted values
  * (enc\d+: prefix) are skipped to prevent double-encryption.
+ *
+ * If a value cannot be encrypted the save is refused with an exception, so
+ * that plaintext never reaches the database by mistake.
  */
 function acuity_encrypt_field_attach_presave(string $entity_type, object $entity): void {
-  if (!acuity_encrypt_key_available()) {
-    watchdog('acuity_encrypt',
-      'Presave: no encryption key configured — encrypted fields on @type saved as plaintext.',
-      ['@type' => $entity_type],
-      WATCHDOG_WARNING
-    );
-    return;
-  }
-
   list(, , $bundle) = entity_extract_ids($entity_type, $entity);
 
   foreach (field_info_instances($entity_type, $bundle) as $field_name => $instance) {
@@ -604,7 +801,10 @@ function acuity_encrypt_field_attach_presave(string $entity_type, object $entity
       foreach ($lang_items as &$item) {
         if (!empty($item['value']) && !acuity_encrypt_is_encrypted($item['value'])) {
           $enc = acuity_encrypt_encrypt($item['value']);
-          if ($enc !== FALSE) {
+          if ($enc === FALSE) {
+            _acuity_encrypt_presave_refuse($field_name);
+          }
+          else {
             // Fail-closed guard for single-line text: the ciphertext must fit
             // the column. Form submissions are caught earlier by the widget
             // validator; this protects programmatic saves (Feeds, custom
@@ -631,13 +831,24 @@ function acuity_encrypt_field_attach_presave(string $entity_type, object $entity
             && !empty($item['summary'])
             && !acuity_encrypt_is_encrypted($item['summary'])) {
           $enc = acuity_encrypt_encrypt($item['summary']);
-          if ($enc !== FALSE) {
-            $item['summary'] = $enc;
+          if ($enc === FALSE) {
+            _acuity_encrypt_presave_refuse($field_name);
           }
+          $item['summary'] = $enc;
         }
       }
       unset($item);
     }
     unset($lang_items);
   }
+}
+
+/**
+ * Stops a save that would store plaintext in an encrypted field.
+ */
+function _acuity_encrypt_presave_refuse(string $field_name): void {
+  throw new RuntimeException(format_string(
+    'acuity_encrypt: field @field could not be encrypted, so nothing was saved. Check that the active key slot has a key.',
+    ['@field' => $field_name]
+  ));
 }

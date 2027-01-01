@@ -228,10 +228,13 @@ function acuity_encrypt_get_slot(string $ciphertext): int|null {
 /**
  * Returns TRUE if an encryption key is available and encryption will work.
  *
+ * @param int|null $slot
+ *   Key slot to check, or NULL (default) for the active slot.
+ *
  * @return bool
  */
-function acuity_encrypt_key_available(): bool {
-  return _acuity_encrypt_get_key() !== NULL;
+function acuity_encrypt_key_available(int|null $slot = NULL): bool {
+  return _acuity_encrypt_get_key($slot ?? acuity_encrypt_active_slot()) !== NULL;
 }
 
 /**
@@ -394,7 +397,30 @@ function acuity_encrypt_init(): void {
  * stays current even if nobody visits the keys overview page.
  */
 function acuity_encrypt_cron(): void {
+  // Automatic cron runs at the end of a page request, then switches to the
+  // anonymous user. Forget entities the visitor's page loaded, so decrypted
+  // values are not picked up by search indexing later in this cron run.
+  foreach (array_keys(entity_get_info()) as $entity_type) {
+    $controller = entity_get_controller($entity_type);
+    if ($controller && method_exists($controller, 'resetStaticCache')) {
+      $controller->resetStaticCache();
+    }
+  }
+
   acuity_encrypt_slot_value_counts();
+}
+
+/**
+ * Implements hook_views_pre_build().
+ *
+ * Views' time-based cache stores loaded entities and rendered output in the
+ * database. That is only a problem for users who get decrypted values, and the
+ * cache is kept per role, so caching is turned off for those users alone.
+ */
+function acuity_encrypt_views_pre_build(&$view): void {
+  if (user_access('view encrypted fields')) {
+    $view->display_handler->set_option('cache', ['type' => 'none']);
+  }
 }
 
 /**
@@ -531,48 +557,38 @@ function _acuity_encrypt_caching_flags_changed(string $entity_type): void {
  *   Key slot identifier.
  */
 function _acuity_encrypt_get_key(int $slot = 1): string|null {
+  $raw = _acuity_encrypt_get_raw_key($slot);
+  return $raw === NULL ? NULL : hash('sha256', $raw, TRUE);
+}
+
+/**
+ * Returns the key for a slot as the administrator entered it, or NULL.
+ *
+ * @param int $slot
+ *   Key slot identifier.
+ */
+function _acuity_encrypt_get_raw_key(int $slot): string|null {
   global $settings;
 
   // 1. settings.php — preferred, never in DB or config exports.
   // Key name matches the slot number: acuity_encrypt_key1, acuity_encrypt_key2, etc.
   // This mirrors the private/external file naming so all methods are consistent.
-  $settings_key_name = 'acuity_encrypt_key' . $slot;
-  if (!empty($settings[$settings_key_name])) {
-    return hash('sha256', $settings[$settings_key_name], TRUE);
+  if (!empty($settings['acuity_encrypt_key' . $slot])) {
+    return $settings['acuity_encrypt_key' . $slot];
   }
 
-  $registry = acuity_encrypt_slots();
-  if (!isset($registry['slots'][$slot])) {
-    return NULL;
+  // 2. The file registered for the slot.
+  $info = acuity_encrypt_slots()['slots'][$slot] ?? NULL;
+  $path = NULL;
+  if ($info && $info['storage'] === 'external_file') {
+    $path = $info['external_path'];
   }
-  $storage = $registry['slots'][$slot]['storage'];
-
-  // 2a. External file — per-slot path stored in the slot registry.
-  if ($storage === 'external_file') {
-    $path = $registry['slots'][$slot]['external_path'];
-    if (!empty($path) && is_readable($path)) {
-      $raw = trim(file_get_contents($path));
-      if (!empty($raw)) {
-        return hash('sha256', $raw, TRUE);
-      }
-    }
-    return NULL;
+  elseif ($info && $info['storage'] === 'private_file') {
+    $path = backdrop_realpath('private://keys/acuity_encrypt_key' . $slot . '.key');
   }
-
-  // 2b. Private file — written by the module via the admin UI.
-  if ($storage === 'private_file') {
-    $uri      = 'private://keys/acuity_encrypt_key' . $slot . '.key';
-    $realpath = backdrop_realpath($uri);
-    if ($realpath && is_readable($realpath)) {
-      $raw = trim(file_get_contents($realpath));
-      if (!empty($raw)) {
-        return hash('sha256', $raw, TRUE);
-      }
-    }
-    return NULL;
+  if (!empty($path) && is_readable($path)) {
+    return trim(file_get_contents($path)) ?: NULL;
   }
-
-  // settings_php storage selected but key not found in settings.php.
   return NULL;
 }
 
@@ -654,13 +670,23 @@ function _acuity_encrypt_registry_set_slot(int $slot, array $info): void {
     ->set('slots', $registry['slots'])
     ->save();
   backdrop_static_reset('acuity_encrypt_slots');
+  watchdog('acuity_encrypt', 'Key slot @id saved, storage: @storage.', ['@id' => $slot, '@storage' => $registry['slots'][$slot]['storage']], WATCHDOG_NOTICE);
 }
 
 /**
- * Maps every field instance using the encrypt widget to its SQL storage.
+ * Maps every text field to its SQL storage.
+ *
+ * All text fields are included, not only those using the encrypt widget: a
+ * field switched away from the widget still holds ciphertext, and its key must
+ * not be reported as safe to retire.
  *
  * @return array
- *   [field_name => ['columns' => [...], 'tables' => [data_table, revision_table]]]
+ *   [field_name => [
+ *     'columns' => [...],
+ *     'tables' => [data_table, revision_table],
+ *     'max_length' => int|NULL (single-line text only),
+ *     'bundles' => [entity_type => [bundles using the encrypt widget]],
+ *   ]]
  */
 function acuity_encrypt_encrypted_field_map(): array {
   $map = [];
@@ -668,18 +694,14 @@ function acuity_encrypt_encrypted_field_map(): array {
     if (!in_array($field['type'], ['text', 'text_long', 'text_with_summary'], TRUE)) {
       continue;
     }
-    $used = FALSE;
+    $encrypted = [];
     foreach (($field['bundles'] ?? []) as $entity_type => $bundles) {
       foreach ($bundles as $bundle) {
         $instance = field_info_instance($entity_type, $field_name, $bundle);
         if ($instance && $instance['widget']['type'] === 'acuity_encrypt_widget') {
-          $used = TRUE;
-          break 2;
+          $encrypted[$entity_type][] = $bundle;
         }
       }
-    }
-    if (!$used) {
-      continue;
     }
     $columns = [$field_name . '_value'];
     if ($field['type'] === 'text_with_summary') {
@@ -688,13 +710,18 @@ function acuity_encrypt_encrypted_field_map(): array {
     $map[$field_name] = [
       'columns' => $columns,
       'tables' => ['field_data_' . $field_name, 'field_revision_' . $field_name],
+      'max_length' => $field['type'] === 'text' ? (int) ($field['settings']['max_length'] ?? 255) : NULL,
+      'bundles' => $encrypted,
     ];
   }
   return $map;
 }
 
 /**
- * Counts encrypted values per slot across all encrypted fields.
+ * Counts encrypted values per slot across all text fields.
+ *
+ * Values other modules encrypt through the API and keep in their own tables
+ * are not counted.
  *
  * Counts BOTH current (field_data_*) and revision (field_revision_*) rows —
  * a slot's key can only be retired when its revisions are re-encrypted too.
@@ -703,14 +730,17 @@ function acuity_encrypt_encrypted_field_map(): array {
  * cached in state for the cheap admin-page missing-key check.
  *
  * @return array
- *   ['slots' => [slot_id => count], 'orphan' => int, 'total' => int]
+ *   ['slots' => [slot_id => count], 'orphan' => int, 'total' => int,
+ *   'plain' => int]
  *   'orphan' counts enc{N}: values whose slot N is not in the registry.
+ *   'plain' counts values not yet encrypted in fields set to encrypt.
  */
 function acuity_encrypt_slot_value_counts(): array {
   $registry = acuity_encrypt_slots();
   $slot_ids = array_keys($registry['slots']);
   $counts = array_fill_keys($slot_ids, 0);
   $total = 0;
+  $plain = 0;
 
   foreach (acuity_encrypt_encrypted_field_map() as $info) {
     foreach ($info['tables'] as $table) {
@@ -718,14 +748,21 @@ function acuity_encrypt_slot_value_counts(): array {
         continue;
       }
       foreach ($info['columns'] as $column) {
-        $total += (int) db_query(
-          "SELECT COUNT(*) FROM {" . $table . "} WHERE $column REGEXP :re",
+        $found = db_query(
+          "SELECT SUBSTRING_INDEX($column, ':', 1) AS slot, COUNT(*) FROM {" . $table . "} WHERE $column REGEXP :re GROUP BY slot",
           [':re' => '^enc[0-9]+:']
-        )->fetchField();
-        foreach ($slot_ids as $sid) {
-          $counts[$sid] += (int) db_query(
-            "SELECT COUNT(*) FROM {" . $table . "} WHERE $column LIKE :prefix",
-            [':prefix' => 'enc' . $sid . ':%']
+        )->fetchAllKeyed();
+        foreach ($found as $prefix => $count) {
+          $total += (int) $count;
+          $sid = (int) substr($prefix, 3);
+          if (isset($counts[$sid])) {
+            $counts[$sid] += (int) $count;
+          }
+        }
+        foreach ($info['bundles'] as $entity_type => $bundles) {
+          $plain += (int) db_query(
+            "SELECT COUNT(*) FROM {" . $table . "} WHERE entity_type = :type AND bundle IN (:bundles) AND $column <> '' AND $column NOT REGEXP :re",
+            [':type' => $entity_type, ':bundles' => $bundles, ':re' => '^enc[0-9]+:']
           )->fetchField();
         }
       }
@@ -736,6 +773,7 @@ function acuity_encrypt_slot_value_counts(): array {
     'slots' => $counts,
     'orphan' => max(0, $total - array_sum($counts)),
     'total' => $total,
+    'plain' => $plain,
   ];
 
   // Refresh the cheap missing-key flag read by hook_init() on admin pages.
